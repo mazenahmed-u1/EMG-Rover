@@ -26,7 +26,7 @@ EMG-Rover/
 │   ├── uno_daq/
 │   │   └── uno_daq.ino                  # ATmega328P Timer1 @ 2kHz ISR + 8-byte binary protocol
 │   └── nano_car/
-│       └── nano_car.ino                 # HC-05 Bluetooth, Watchdog, and 3V motor PWM control
+│       └── nano_car.ino                 # ESP32 Bluetooth, Watchdog, and 3V motor PWM control
 ├── software/
 │   ├── emg_rover/                       # Core from-scratch Python DSP & control package
 │   │   ├── __init__.py
