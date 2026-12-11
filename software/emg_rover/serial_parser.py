@@ -3,6 +3,9 @@ from .models import SamplePair
 PACKET_HEADER = 0xA5
 PACKET_SIZE = 8
 
+MAX_BACKWARD = 16
+MAX_FORWARD_GAP = 4000
+
 
 class PacketParser:
     def __init__(self):
@@ -38,22 +41,34 @@ class PacketParser:
                 _seq = int.from_bytes(packet[1:3], byteorder="little")
                 _ch1 = int.from_bytes(packet[3:5], byteorder="little")
                 _ch2 = int.from_bytes(packet[5:7], byteorder="little")
+                if _ch1 > 1023 or _ch2 > 1023:
+                    del self.raw_data_buffer[0]
+                    continue
+                restart = False
 
                 if self.last_sequence is None:
                     self._sample_index = 0
                     missing_before = 0
-                    self.last_sequence = _seq
 
                 else:
                     delta = (_seq - self.last_sequence) & 0xFFFF
 
-                    if delta == 0 or delta >= 0x8000:
+                    # Duplicate or slightly old packet
+                    if delta == 0 or delta >= 0x10000 - MAX_BACKWARD:
                         del self.raw_data_buffer[:PACKET_SIZE]
                         continue
 
-                    missing_before = delta - 1
-                    self._sample_index += delta
-                    self.last_sequence = _seq
+                    # Large discontinuity: likely Arduino restart
+                    if delta > MAX_FORWARD_GAP:
+                        self._sample_index += 1
+                        missing_before = 0
+                        restart = True
+
+                    else:
+                        missing_before = delta - 1
+                        self._sample_index += delta
+
+                self.last_sequence = _seq
 
                 samples.append(
                     SamplePair(
@@ -61,7 +76,8 @@ class PacketParser:
                         ch2=_ch2,
                         sequence=_seq,
                         sample_index=self._sample_index,
-                        missing_before=missing_before
+                        missing_before=missing_before,
+                        restart = restart
                     )
                 )
 

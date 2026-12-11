@@ -1,4 +1,6 @@
 
+import random
+
 from emg_rover.serial_parser import PacketParser
 
 
@@ -40,6 +42,7 @@ def test_fragmented_packet():
     assert sample.ch2 == 480
     assert sample.sample_index == 0
     assert sample.missing_before == 0
+    assert sample.restart is False
 
     print("Fragmentation test: PASSED")
 
@@ -103,6 +106,7 @@ def test_sequence_wraparound():
     assert result[1].sequence == 1
     assert result[1].sample_index == 3
     assert result[1].missing_before == 2
+    assert result[1].restart is False
 
     print("Sequence wraparound test: PASSED")
 
@@ -183,6 +187,133 @@ def test_duplicate_and_out_of_order():
     print("Duplicate / out-of-order test: PASSED")
 
 
+# TEST 09: Arduino Restart Detection
+def test_restart_is_flagged():
+    parser = PacketParser()
+
+    first_result = parser.feed(
+        make_packet(30000, 500, 480)
+    )
+
+    result = parser.feed(
+        make_packet(3, 501, 481)
+    )
+
+    assert len(first_result) == 1
+    assert len(result) == 1
+
+    sample = result[0]
+
+    assert sample.sequence == 3
+    assert sample.restart is True
+    assert sample.missing_before == 0
+    assert sample.sample_index == 1
+
+    print("Restart detection test: PASSED")
+
+
+# TEST 10: ADC Range Validation
+def test_adc_range_validation():
+
+    invalid_cases = [
+        (2000, 480),  # Invalid CH1
+        (500, 2000),  # Invalid CH2
+    ]
+
+    for ch1, ch2 in invalid_cases:
+        parser = PacketParser()
+
+        invalid_packet = make_packet(100, ch1, ch2)
+        valid_packet = make_packet(101, 501, 481)
+
+        result = parser.feed(invalid_packet + valid_packet)
+
+        assert len(result) == 1
+        assert result[0].sequence == 101
+        assert result[0].ch1 == 501
+        assert result[0].ch2 == 481
+
+    print("ADC range validation test: PASSED")
+
+
+# TEST 11: Header Byte Inside Payload
+def test_header_byte_inside_payload():
+    parser = PacketParser()
+
+    packet1 = make_packet(0x00A5, 0x01A5, 0x02A5)
+    packet2 = make_packet(0x00A6, 0x00A5, 0x00A5)
+
+    result = parser.feed(packet1 + packet2)
+
+    assert len(result) == 2
+
+    assert (
+        result[0].sequence,
+        result[0].ch1,
+        result[0].ch2,
+    ) == (0x00A5, 0x01A5, 0x02A5)
+
+    assert (
+        result[1].sequence,
+        result[1].ch1,
+        result[1].ch2,
+    ) == (0x00A6, 0x00A5, 0x00A5)
+
+    print("Header inside payload test: PASSED")
+
+
+# TEST 12: Random Chunking
+def test_any_chunking_gives_same_result():
+    stream = b"".join(
+        make_packet(i, 500 + i % 20, 480)
+        for i in range(300)
+    )
+
+    expected_parser = PacketParser()
+    expected = expected_parser.feed(stream)
+
+    expected_data = [
+        (
+            s.sequence,
+            s.ch1,
+            s.ch2,
+            s.sample_index,
+            s.missing_before,
+        )
+        for s in expected
+    ]
+
+    rng = random.Random(1)
+
+    for _ in range(200):
+        parser = PacketParser()
+        received = []
+        i = 0
+
+        while i < len(stream):
+            chunk_size = rng.randint(1, 20)
+
+            chunk = stream[i:i + chunk_size]
+            received.extend(parser.feed(chunk))
+
+            i += chunk_size
+
+        received_data = [
+            (
+                s.sequence,
+                s.ch1,
+                s.ch2,
+                s.sample_index,
+                s.missing_before,
+            )
+            for s in received
+        ]
+
+        assert received_data == expected_data
+
+    print("Random chunking test: PASSED")
+
+
 def main():
     tests = [
         test_fragmented_packet,
@@ -193,6 +324,10 @@ def main():
         test_checksum_recovery,
         test_valid_then_incomplete,
         test_duplicate_and_out_of_order,
+        test_restart_is_flagged,
+        test_adc_range_validation,
+        test_header_byte_inside_payload,
+        test_any_chunking_gives_same_result,
     ]
 
     print("\nRunning PacketParser tests...\n")

@@ -28,3 +28,4 @@ class SamplePair:
     sequence: int
     sample_index: int
     missing_before: int = 0
+    restart: bool = False
