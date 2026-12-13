@@ -29,3 +29,13 @@ class SamplePair:
     sample_index: int
     missing_before: int = 0
     restart: bool = False
+
+
+@dataclass(frozen=True)
+class FilteredSamplePair:
+    ch1: float
+    ch2: float
+    sequence: int
+    sample_index: int
+    missing_before: int = 0
+    restart: bool = False
