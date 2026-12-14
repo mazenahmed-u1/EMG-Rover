@@ -71,8 +71,31 @@ class TestClassifyMuscleLevel(unittest.TestCase):
         )
 
     def test_invalid_thresholds(self):
-        with self.assertRaises(ValueError):
-            classify_muscle_level(0.5, 0.8, 0.3)
+        invalid_pairs = (
+            (0.8, 0.3),
+            (0.3, 0.3),
+            (float("nan"), 0.7),
+            (0.3, float("inf")),
+        )
+
+        for low, high in invalid_pairs:
+            with self.subTest(low=low, high=high):
+                with self.assertRaises(ValueError):
+                    classify_muscle_level(0.5, low, high)
+
+    def test_invalid_envelope_values(self):
+        invalid_values = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "invalid",
+            True,
+        )
+
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    classify_muscle_level(value, 0.3, 0.7)
 
 
 class TestMapMuscleLevels(unittest.TestCase):
@@ -249,18 +272,48 @@ class TestMotorFSM(unittest.TestCase):
         self.assertEqual(fsm.candidate_count, 0)
 
     def test_invalid_ch1_thresholds(self):
-        with self.assertRaises(ValueError):
-            MotorFSM(0.8, 0.3, 0.3, 0.7)
+        invalid_pairs = (
+            (0.8, 0.3),
+            (float("nan"), 0.7),
+            (0.3, float("inf")),
+        )
+
+        for low, high in invalid_pairs:
+            with self.subTest(low=low, high=high):
+                with self.assertRaises(ValueError):
+                    MotorFSM(low, high, 0.3, 0.7)
 
     def test_invalid_ch2_thresholds(self):
-        with self.assertRaises(ValueError):
-            MotorFSM(0.3, 0.7, 0.8, 0.3)
+        invalid_pairs = (
+            (0.8, 0.3),
+            (float("nan"), 0.7),
+            (0.3, float("inf")),
+        )
+
+        for low, high in invalid_pairs:
+            with self.subTest(low=low, high=high):
+                with self.assertRaises(ValueError):
+                    MotorFSM(0.3, 0.7, low, high)
 
     def test_invalid_confirmation_samples(self):
         for value in (0, -1, 1.5, True):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     make_fsm(confirmation_samples=value)
+
+    def test_non_finite_sample_stops_and_resets_fsm(self):
+        fsm = make_fsm(confirmation_samples=1)
+
+        fsm.process(make_sample(ch1=0.5))
+
+        self.assertEqual(fsm.current_command, MotorCommand.FORWARD)
+
+        result = fsm.process(make_sample(ch1=float("nan")))
+
+        self.assertEqual(result, MotorCommand.STOP)
+        self.assertEqual(fsm.current_command, MotorCommand.STOP)
+        self.assertIsNone(fsm.candidate_command)
+        self.assertEqual(fsm.candidate_count, 0)
 
 
 class TestDefaults(unittest.TestCase):
@@ -306,6 +359,7 @@ class TestReleaseDebounce(unittest.TestCase):
         for _ in range(5):
             fsm.process(make_sample())
             fsm.process(make_sample())
+
             result = fsm.process(make_sample(ch1=0.5))
 
             self.assertEqual(result, MotorCommand.FORWARD)
@@ -426,7 +480,11 @@ class TestRealisticWaveforms(unittest.TestCase):
 
         self.assertEqual(
             commands_seen(self.new_fsm(), values),
-            [MotorCommand.STOP, MotorCommand.REVERSE, MotorCommand.STOP],
+            [
+                MotorCommand.STOP,
+                MotorCommand.REVERSE,
+                MotorCommand.STOP,
+            ],
         )
 
     def test_light_grip_with_ripple_is_steady(self):
@@ -436,12 +494,17 @@ class TestRealisticWaveforms(unittest.TestCase):
         commands = []
 
         for i, value in enumerate(values):
-            commands.append(fsm.process(make_sample(ch1=value, sequence=i)))
+            commands.append(
+                fsm.process(make_sample(ch1=value, sequence=i))
+            )
 
         changes = sum(
             a != b for a, b in zip(commands, commands[1:])
         )
-        forward_share = commands.count(MotorCommand.FORWARD) / len(commands)
+
+        forward_share = commands.count(
+            MotorCommand.FORWARD
+        ) / len(commands)
 
         self.assertLessEqual(changes, 3)
         self.assertGreaterEqual(forward_share, 0.90)
@@ -452,7 +515,10 @@ class TestRealisticWaveforms(unittest.TestCase):
         for i in range(1500):
             fsm.process(make_sample(ch1=0.5, sequence=i))
 
-        self.assertEqual(fsm.current_command, MotorCommand.FORWARD)
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.FORWARD
+        )
 
         samples_until_stop = 0
 
@@ -462,7 +528,10 @@ class TestRealisticWaveforms(unittest.TestCase):
             if fsm.process(make_sample(ch1=0.0, sequence=i)) == MotorCommand.STOP:
                 break
 
-        self.assertLessEqual(samples_until_stop, fsm.release_samples)
+        self.assertLessEqual(
+            samples_until_stop,
+            fsm.release_samples
+        )
 
 
 if __name__ == "__main__":

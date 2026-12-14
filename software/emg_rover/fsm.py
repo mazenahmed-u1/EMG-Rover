@@ -8,13 +8,21 @@ DEFAULT_CONFIRMATION_SAMPLES = 500
 DEFAULT_RELEASE_SAMPLES = 100
 
 
-def ms_to_samples(milliseconds: float, sampling_rate: int = SAMPLING_RATE) -> int:
-    if (
-            isinstance(milliseconds, bool)
-            or not isinstance(milliseconds, (int, float))
-            or not math.isfinite(milliseconds)
-            or milliseconds <= 0
-    ):
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def ms_to_samples(
+        milliseconds: float,
+        sampling_rate: int = SAMPLING_RATE
+) -> int:
+    if not _is_finite_number(milliseconds) or milliseconds <= 0:
         raise ValueError("milliseconds must be a positive finite number")
 
     if (
@@ -46,6 +54,11 @@ def classify_muscle_level(
         low_threshold: float,
         high_threshold: float
 ) -> MuscleLevel:
+    if not all(_is_finite_number(v) for v in (
+            val, low_threshold, high_threshold
+    )):
+        raise ValueError("Values and thresholds must be finite numbers")
+
     if low_threshold >= high_threshold:
         raise ValueError("low_threshold must be lower than high_threshold")
 
@@ -78,7 +91,11 @@ def map_muscle_levels(
 
 
 def _require_positive_int(name: str, value) -> None:
-    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+    if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value <= 0
+    ):
         raise ValueError(f"{name} must be a positive integer")
 
 
@@ -93,6 +110,16 @@ class MotorFSM:
             confirmation_samples: int = DEFAULT_CONFIRMATION_SAMPLES,
             release_samples: int = DEFAULT_RELEASE_SAMPLES
     ):
+        thresholds = (
+            ch1_low_threshold,
+            ch1_high_threshold,
+            ch2_low_threshold,
+            ch2_high_threshold
+        )
+
+        if not all(_is_finite_number(value) for value in thresholds):
+            raise ValueError("Thresholds must be finite numbers")
+
         if not ch1_low_threshold < ch1_high_threshold:
             raise ValueError("Invalid CH1 thresholds")
 
@@ -131,8 +158,12 @@ class MotorFSM:
             ch1_high_threshold,
             ch2_low_threshold,
             ch2_high_threshold,
-            confirmation_samples=ms_to_samples(confirm_ms, sampling_rate),
-            release_samples=ms_to_samples(release_ms, sampling_rate)
+            confirmation_samples=ms_to_samples(
+                confirm_ms, sampling_rate
+            ),
+            release_samples=ms_to_samples(
+                release_ms, sampling_rate
+            )
         )
 
     def _reset_state(self) -> None:
@@ -143,6 +174,13 @@ class MotorFSM:
 
     def process(self, sample: EnvelopeSamplePair) -> MotorCommand:
         if sample.missing_before > 0 or sample.restart:
+            self._reset_state()
+            return MotorCommand.STOP
+
+        if (
+                not _is_finite_number(sample.ch1)
+                or not _is_finite_number(sample.ch2)
+        ):
             self._reset_state()
             return MotorCommand.STOP
 
