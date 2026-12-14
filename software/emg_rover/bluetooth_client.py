@@ -1,4 +1,6 @@
-import socket
+import math
+
+import serial
 
 from .fsm import MotorCommand
 
@@ -15,56 +17,90 @@ class BluetoothClient:
 
     def __init__(
             self,
-            address: str,
-            channel: int = 1,
-            timeout: float = 5.0
+            port: str,
+            baudrate: int = 115200,
+            timeout: float = 1.0
     ):
-        if not address:
-            raise ValueError("Bluetooth address cannot be empty")
+        if not isinstance(port, str) or not port.strip():
+            raise ValueError("Bluetooth port cannot be empty")
 
-        if not isinstance(channel, int) or isinstance(channel, bool) or channel <= 0:
-            raise ValueError("Channel must be a positive integer")
+        if (
+                not isinstance(baudrate, int)
+                or isinstance(baudrate, bool)
+                or baudrate <= 0
+        ):
+            raise ValueError("Baudrate must be a positive integer")
 
-        if timeout <= 0:
-            raise ValueError("Timeout must be positive")
+        if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+                or timeout <= 0
+        ):
+            raise ValueError("Timeout must be positive and finite")
 
-        self.address = address
-        self.channel = channel
+        self.port = port.strip()
+        self.baudrate = baudrate
         self.timeout = timeout
 
-        self._socket: socket.socket | None = None
+        self._connection: serial.Serial | None = None
         self._last_command: MotorCommand | None = None
 
     @property
     def is_connected(self) -> bool:
-        return self._socket is not None
+        return (
+                self._connection is not None
+                and self._connection.is_open
+        )
 
     def connect(self) -> None:
         if self.is_connected:
             return
 
-        if not hasattr(socket, "AF_BLUETOOTH"):
-            raise OSError("Bluetooth is not supported on this platform")
+        if self._connection is not None:
+            self.close(send_stop=False)
 
-        connection = socket.socket(
-            socket.AF_BLUETOOTH,
-            socket.SOCK_STREAM,
-            socket.BTPROTO_RFCOMM
+        connection = serial.Serial(
+            port=self.port,
+            baudrate=self.baudrate,
+            timeout=0,
+            write_timeout=self.timeout
         )
 
-        connection.settimeout(self.timeout)
+        self._connection = connection
+        self._last_command = None
 
         try:
-            connection.connect((self.address, self.channel))
-            self._socket = connection
-            self._last_command = None
-            self.send_command(MotorCommand.STOP)
+            self.arm()
 
-        except OSError:
-            connection.close()
-            self._socket = None
-            self._last_command = None
+        except Exception:
+            self.close(send_stop=False)
             raise
+
+    def _write(self, data: bytes) -> None:
+        if not self.is_connected:
+            raise RuntimeError("Bluetooth is not connected")
+
+        try:
+            written = self._connection.write(data)
+
+            if written != len(data):
+                raise serial.SerialTimeoutException(
+                    "Incomplete Bluetooth transmission"
+                )
+
+            self._connection.flush()
+
+        except (serial.SerialException, OSError) as exc:
+            self.close(send_stop=False)
+
+            raise ConnectionError(
+                "Bluetooth transmission failed"
+            ) from exc
+
+    def arm(self) -> None:
+        self._write(b"S")
+        self._last_command = MotorCommand.STOP
 
     def send_command(self, command: MotorCommand) -> bool:
         if not isinstance(command, MotorCommand):
@@ -76,33 +112,33 @@ class BluetoothClient:
         if command == self._last_command:
             return False
 
-        try:
-            self._socket.sendall(_COMMAND_BYTES[command])
-        except OSError as exc:
-            self.close()
-            raise ConnectionError("Bluetooth transmission failed") from exc
-
+        self._write(_COMMAND_BYTES[command])
         self._last_command = command
+
         return True
 
     def send_heartbeat(self) -> None:
-        if not self.is_connected:
-            raise RuntimeError("Bluetooth is not connected")
+        self._write(b"H")
 
-        command = self._last_command or MotorCommand.STOP
+    def close(self, send_stop: bool = True) -> None:
+        connection = self._connection
+
+        self._connection = None
+        self._last_command = None
+
+        if connection is None:
+            return
 
         try:
-            self._socket.sendall(_COMMAND_BYTES[command])
-        except OSError as exc:
-            self.close()
-            raise ConnectionError("Bluetooth heartbeat failed") from exc
+            if connection.is_open and send_stop:
+                connection.write(b"S")
+                connection.flush()
 
-    def close(self) -> None:
-        if self._socket is not None:
-            self._socket.close()
-            self._socket = None
+        except (serial.SerialException, OSError):
+            pass
 
-        self._last_command = None
+        finally:
+            connection.close()
 
     def __enter__(self):
         self.connect()
