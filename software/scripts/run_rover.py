@@ -8,13 +8,12 @@ import serial
 
 from emg_rover.filters import EMGFilter
 from emg_rover.envelope import EMGEnvelope
-from emg_rover.fsm import MotorFSM, MotorCommand
-from emg_rover.models import SamplePair
+from emg_rover.fsm import MotorFSM
 from emg_rover.pipeline import EMGPipeline
 from emg_rover.serial_reader import SerialReader
 from emg_rover.wifi_client import WiFiClient
 
-# ESP32 watchdog in ESP32_car.ino = 1000 ms
+# Must match FAILSAFE_TIMEOUT_MS in ESP32 firmware.
 ESP32_TIMEOUT = 1.0
 
 QUEUE_SIZE = 512
@@ -22,7 +21,7 @@ QUEUE_SIZE = 512
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="MyoDrive EMG Rover Controller (Wi-Fi)"
+        description="MyoDrive EMG Rover Controller - Wi-Fi"
     )
 
     # Arduino USB Serial
@@ -92,7 +91,7 @@ def parse_args():
     parser.add_argument(
         "--heartbeat-interval",
         type=float,
-        default=0.4
+        default=0.3
     )
 
     parser.add_argument(
@@ -105,57 +104,66 @@ def parse_args():
 
 
 def serial_worker(
-        reader: SerialReader,
-        sample_queue: queue.Queue[SamplePair],
-        finished: threading.Event,
-        errors: list[Exception],
-        stop_event: threading.Event
-) -> None:
+        reader,
+        sample_queue,
+        finished,
+        errors,
+        stop_event
+):
     """
     Read Arduino samples in a separate thread
     and push them into the processing queue.
     """
 
     try:
+
         for sample in reader.read_samples():
 
             if stop_event.is_set():
                 break
 
             try:
+
                 sample_queue.put(
                     sample,
                     timeout=0.1
                 )
 
             except queue.Full:
+
                 errors.append(
                     RuntimeError(
                         "Processing queue overflow. "
-                        "The software cannot keep up with "
-                        "incoming samples."
+                        "The software cannot keep up "
+                        "with incoming samples."
                     )
                 )
+
                 break
 
     except Exception as exc:
+
         errors.append(exc)
 
     finally:
+
         finished.set()
 
 
-def validate_args(args, logger) -> bool:
+def validate_args(args, logger):
     if args.sampling_rate <= 0:
-        logger.error("Sampling rate must be positive")
+        logger.error(
+            "Sampling rate must be positive"
+        )
+
         return False
 
     if not 0 < args.heartbeat_interval < ESP32_TIMEOUT:
         logger.error(
             "Heartbeat interval must be positive "
-            "and below the ESP32 watchdog timeout "
-            "(1 second)."
+            "and below the ESP32 watchdog timeout."
         )
+
         return False
 
     if not 0 < args.sample_timeout < ESP32_TIMEOUT:
@@ -163,20 +171,27 @@ def validate_args(args, logger) -> bool:
             "Sample timeout must be positive "
             "and below the ESP32 watchdog timeout."
         )
+
         return False
 
-    if not 0 < args.wifi_timeout:
-        logger.error("Wi-Fi timeout must be positive")
+    if args.wifi_timeout <= 0:
+        logger.error(
+            "Wi-Fi timeout must be positive"
+        )
+
         return False
 
     if not 1 <= args.wifi_port <= 65535:
-        logger.error("Wi-Fi port must be between 1 and 65535")
+        logger.error(
+            "Wi-Fi port must be between 1 and 65535"
+        )
+
         return False
 
     return True
 
 
-def main() -> int:
+def main():
     args = parse_args()
 
     logging.basicConfig(
@@ -190,6 +205,7 @@ def main() -> int:
         return 1
 
     try:
+
         # ====================================================
         # 1. Initialize signal processing
         # ====================================================
@@ -217,38 +233,46 @@ def main() -> int:
         )
 
         # ====================================================
-        # 2. Connect to ESP32 over Wi-Fi
+        # 2. Connect to Arduino first
         # ====================================================
 
-        with WiFiClient(
-                host=args.wifi_host,
-                port=args.wifi_port,
-                timeout=args.wifi_timeout
-        ) as wifi:
-
-            logger.info("Connected to ESP32 over Wi-Fi")
-            logger.info(
-                "ESP32: %s:%s",
-                args.wifi_host,
-                args.wifi_port
-            )
+        with SerialReader(
+                port=args.serial_port,
+                baudrate=args.baudrate
+        ) as reader:
 
             # =================================================
-            # 3. Connect to Arduino
+            # 3. Connect to ESP32 over Wi-Fi
             # =================================================
 
-            with SerialReader(
-                    port=args.serial_port,
-                    baudrate=args.baudrate
-            ) as reader:
+            with WiFiClient(
+                    host=args.wifi_host,
+                    port=args.wifi_port,
+                    timeout=args.wifi_timeout
+            ) as wifi:
 
-                sample_queue: queue.Queue[SamplePair] = (
-                    queue.Queue(maxsize=QUEUE_SIZE)
+                logger.info(
+                    "Connected to ESP32 over Wi-Fi"
+                )
+
+                logger.info(
+                    "ESP32 address: %s:%s",
+                    args.wifi_host,
+                    args.wifi_port
+                )
+
+                # =============================================
+                # 4. Create sample processing queue
+                # =============================================
+
+                sample_queue = queue.Queue(
+                    maxsize=QUEUE_SIZE
                 )
 
                 finished = threading.Event()
                 stop_event = threading.Event()
-                errors: list[Exception] = []
+
+                errors = []
 
                 reader_thread = threading.Thread(
                     target=serial_worker,
@@ -265,49 +289,63 @@ def main() -> int:
                 reader_thread.start()
 
                 # =============================================
-                # 4. Startup information
+                # 5. Startup information
                 # =============================================
 
                 logger.info("======================================")
-                logger.info("MyoDrive started")
-                logger.info("Arduino: %s", args.serial_port)
+                logger.info("          MyoDrive Started")
+                logger.info("======================================")
+
+                logger.info(
+                    "Arduino port: %s",
+                    args.serial_port
+                )
+
                 logger.info(
                     "ESP32 Wi-Fi: %s:%s",
                     args.wifi_host,
                     args.wifi_port
                 )
+
                 logger.info(
                     "Sampling rate: %s Hz",
                     args.sampling_rate
                 )
+
                 logger.info("Input channel: A1")
+
                 logger.info(
                     "Low threshold: %s",
                     args.ch1_low
                 )
+
                 logger.info(
                     "High threshold: %s",
                     args.ch1_high
                 )
-                logger.info("BENCH MODE: ACTIVE")
+
                 logger.info(
-                    "Movement commands are NOT transmitted."
+                    "Heartbeat interval: %.2f s",
+                    args.heartbeat_interval
                 )
-                logger.info("Only STOP and HEARTBEAT are sent.")
+
                 logger.info("======================================")
+
+                # =============================================
+                # 6. Runtime state
+                # =============================================
 
                 stream_active = False
 
                 last_sample_time = time.monotonic()
                 last_heartbeat = time.monotonic()
 
-                last_reported_command = MotorCommand.STOP
-
                 # =============================================
-                # 5. Main processing loop
+                # 7. Main processing loop
                 # =============================================
 
                 try:
+
                     while True:
 
                         # -------------------------------------
@@ -329,14 +367,16 @@ def main() -> int:
                         # -------------------------------------
 
                         try:
+
                             sample = sample_queue.get(
                                 timeout=0.05
                             )
 
                         except queue.Empty:
+
                             now = time.monotonic()
 
-                            # Arduino sample timeout
+                            # Check Arduino data timeout.
                             if (
                                     stream_active
                                     and now - last_sample_time
@@ -346,18 +386,15 @@ def main() -> int:
                                 motor_fsm.reset()
 
                                 stream_active = False
-
                                 last_heartbeat = now
-                                last_reported_command = (
-                                    MotorCommand.STOP
-                                )
 
                                 logger.warning(
                                     "Arduino data timeout. "
                                     "STOP requested."
                                 )
 
-                            # Keep ESP32 watchdog alive
+                            # Keep ESP32 connection alive,
+                            # even while waiting for Arduino data.
                             if (
                                     now - last_heartbeat
                                     >= args.heartbeat_interval
@@ -378,11 +415,8 @@ def main() -> int:
                             motor_fsm.reset()
 
                             stream_active = True
-                            last_heartbeat = now
 
-                            last_reported_command = (
-                                MotorCommand.STOP
-                            )
+                            last_heartbeat = now
 
                             logger.info(
                                 "Arduino sample stream active"
@@ -405,11 +439,9 @@ def main() -> int:
                                 or sample.restart
                         ):
                             wifi.arm()
+                            motor_fsm.reset()
 
                             last_heartbeat = now
-                            last_reported_command = (
-                                MotorCommand.STOP
-                            )
 
                             logger.warning(
                                 "Sample discontinuity detected. "
@@ -419,31 +451,14 @@ def main() -> int:
                             continue
 
                         # -------------------------------------
-                        # BENCH MODE
-                        #
-                        # Calculate the command, but do not
-                        # transmit movement commands to ESP32.
-                        #
-                        # Only STOP is allowed to be sent.
+                        # Send actual motor command over Wi-Fi
                         # -------------------------------------
 
-                        if command != last_reported_command:
-
-                            if command == MotorCommand.STOP:
-                                wifi.arm()
-
-                                logger.info(
-                                    "Motor command: STOP"
-                                )
-
-                            else:
-                                logger.info(
-                                    "Detected command: %s "
-                                    "(not transmitted: BENCH MODE)",
-                                    command.name
-                                )
-
-                            last_reported_command = command
+                        if wifi.send_command(command):
+                            logger.info(
+                                "Motor command sent: %s",
+                                command.name
+                            )
 
                         # -------------------------------------
                         # ESP32 heartbeat
@@ -457,18 +472,29 @@ def main() -> int:
                             last_heartbeat = now
 
                 finally:
+
                     # =========================================
-                    # 6. Cleanup
+                    # 8. Cleanup
                     # =========================================
+
+                    logger.info(
+                        "Stopping MyoDrive..."
+                    )
 
                     stop_event.set()
 
                     reader.close()
 
-                    reader_thread.join(timeout=1.0)
+                    reader_thread.join(
+                        timeout=1.0
+                    )
 
     except KeyboardInterrupt:
-        logger.info("MyoDrive stopped by user")
+
+        logger.info(
+            "MyoDrive stopped by user"
+        )
+
         return 0
 
     except (
