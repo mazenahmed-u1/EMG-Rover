@@ -50,47 +50,42 @@ class MuscleLevel(Enum):
 
 
 def classify_muscle_level(
-        val: float,
+        value: float,
         low_threshold: float,
         high_threshold: float
 ) -> MuscleLevel:
-    if not all(_is_finite_number(v) for v in (
-            val, low_threshold, high_threshold
-    )):
+    if not all(
+            _is_finite_number(item)
+            for item in (value, low_threshold, high_threshold)
+    ):
         raise ValueError("Values and thresholds must be finite numbers")
 
     if low_threshold >= high_threshold:
         raise ValueError("low_threshold must be lower than high_threshold")
 
-    if val < low_threshold:
+    if value < low_threshold:
         return MuscleLevel.REST
 
-    if val >= high_threshold:
-        return MuscleLevel.HIGH
+    if value < high_threshold:
+        return MuscleLevel.LOW
 
-    return MuscleLevel.LOW
-
-
-_COMMAND_TABLE = {
-    (MuscleLevel.REST, MuscleLevel.REST): MotorCommand.STOP,
-    (MuscleLevel.LOW, MuscleLevel.REST): MotorCommand.FORWARD,
-    (MuscleLevel.HIGH, MuscleLevel.REST): MotorCommand.REVERSE,
-    (MuscleLevel.REST, MuscleLevel.LOW): MotorCommand.LEFT,
-    (MuscleLevel.REST, MuscleLevel.HIGH): MotorCommand.RIGHT,
-}
+    return MuscleLevel.HIGH
 
 
-def map_muscle_levels(
-        ch1_level: MuscleLevel,
-        ch2_level: MuscleLevel
-) -> MotorCommand:
-    return _COMMAND_TABLE.get(
-        (ch1_level, ch2_level),
-        MotorCommand.STOP
-    )
+def map_muscle_level(level: MuscleLevel) -> MotorCommand:
+    mapping = {
+        MuscleLevel.REST: MotorCommand.STOP,
+        MuscleLevel.LOW: MotorCommand.FORWARD,
+        MuscleLevel.HIGH: MotorCommand.REVERSE,
+    }
+
+    try:
+        return mapping[level]
+    except KeyError as exc:
+        raise ValueError("Invalid muscle level") from exc
 
 
-def _require_positive_int(name: str, value) -> None:
+def _require_positive_int(name: str, value: int) -> None:
     if (
             not isinstance(value, int)
             or isinstance(value, bool)
@@ -105,107 +100,102 @@ class MotorFSM:
             self,
             ch1_low_threshold: float,
             ch1_high_threshold: float,
-            ch2_low_threshold: float,
-            ch2_high_threshold: float,
             confirmation_samples: int = DEFAULT_CONFIRMATION_SAMPLES,
             release_samples: int = DEFAULT_RELEASE_SAMPLES
     ):
-        thresholds = (
-            ch1_low_threshold,
-            ch1_high_threshold,
-            ch2_low_threshold,
-            ch2_high_threshold
-        )
 
-        if not all(_is_finite_number(value) for value in thresholds):
+        if not all(
+                _is_finite_number(value)
+                for value in (ch1_low_threshold, ch1_high_threshold)
+        ):
             raise ValueError("Thresholds must be finite numbers")
 
-        if not ch1_low_threshold < ch1_high_threshold:
+        if ch1_low_threshold >= ch1_high_threshold:
             raise ValueError("Invalid CH1 thresholds")
 
-        if not ch2_low_threshold < ch2_high_threshold:
-            raise ValueError("Invalid CH2 thresholds")
+        _require_positive_int(
+            "confirmation_samples",
+            confirmation_samples
+        )
 
-        _require_positive_int("confirmation_samples", confirmation_samples)
-        _require_positive_int("release_samples", release_samples)
+        _require_positive_int(
+            "release_samples",
+            release_samples
+        )
 
         self.ch1_low_threshold = ch1_low_threshold
         self.ch1_high_threshold = ch1_high_threshold
-        self.ch2_low_threshold = ch2_low_threshold
-        self.ch2_high_threshold = ch2_high_threshold
 
         self.confirmation_samples = confirmation_samples
         self.release_samples = release_samples
 
         self.current_command: MotorCommand = MotorCommand.STOP
         self.candidate_command: MotorCommand | None = None
-        self.candidate_count = 0
-        self.stop_count = 0
+        self.candidate_count: int = 0
+        self.stop_count: int = 0
+
+        self.reset()
 
     @classmethod
     def from_ms(
             cls,
             ch1_low_threshold: float,
             ch1_high_threshold: float,
-            ch2_low_threshold: float,
-            ch2_high_threshold: float,
             confirm_ms: float = 250,
             release_ms: float = 50,
             sampling_rate: int = SAMPLING_RATE
     ) -> "MotorFSM":
+
         return cls(
-            ch1_low_threshold,
-            ch1_high_threshold,
-            ch2_low_threshold,
-            ch2_high_threshold,
+            ch1_low_threshold=ch1_low_threshold,
+            ch1_high_threshold=ch1_high_threshold,
             confirmation_samples=ms_to_samples(
-                confirm_ms, sampling_rate
+                confirm_ms,
+                sampling_rate
             ),
             release_samples=ms_to_samples(
-                release_ms, sampling_rate
+                release_ms,
+                sampling_rate
             )
         )
 
-    def _reset_state(self) -> None:
+    def reset(self) -> None:
+
         self.current_command = MotorCommand.STOP
         self.candidate_command = None
         self.candidate_count = 0
         self.stop_count = 0
 
+    def _reset_state(self) -> None:
+        self.reset()
+
     def process(self, sample: EnvelopeSamplePair) -> MotorCommand:
+
         if sample.missing_before > 0 or sample.restart:
-            self._reset_state()
+            self.reset()
             return MotorCommand.STOP
 
-        if (
-                not _is_finite_number(sample.ch1)
-                or not _is_finite_number(sample.ch2)
-        ):
-            self._reset_state()
+        if not _is_finite_number(sample.ch1):
+            self.reset()
             return MotorCommand.STOP
 
-        ch1_level = classify_muscle_level(
-            sample.ch1,
-            self.ch1_low_threshold,
-            self.ch1_high_threshold
+        muscle_level = classify_muscle_level(
+            value=sample.ch1,
+            low_threshold=self.ch1_low_threshold,
+            high_threshold=self.ch1_high_threshold
         )
 
-        ch2_level = classify_muscle_level(
-            sample.ch2,
-            self.ch2_low_threshold,
-            self.ch2_high_threshold
-        )
-
-        requested_command = map_muscle_levels(ch1_level, ch2_level)
+        requested_command = map_muscle_level(muscle_level)
 
         if requested_command == MotorCommand.STOP:
+
             self.candidate_command = None
             self.candidate_count = 0
+
             self.stop_count += 1
 
             if self.stop_count >= self.release_samples:
-                self._reset_state()
-                return MotorCommand.STOP
+                self.reset()
 
             return self.current_command
 
@@ -214,6 +204,7 @@ class MotorFSM:
         if requested_command == self.current_command:
             self.candidate_command = None
             self.candidate_count = 0
+
             return self.current_command
 
         if requested_command == self.candidate_command:
@@ -224,6 +215,7 @@ class MotorFSM:
 
         if self.candidate_count >= self.confirmation_samples:
             self.current_command = requested_command
+
             self.candidate_command = None
             self.candidate_count = 0
 

@@ -2,26 +2,36 @@ import math
 import random
 import unittest
 
+from typing import cast
+
 from emg_rover.fsm import (
     MotorCommand,
     MuscleLevel,
     MotorFSM,
     classify_muscle_level,
-    map_muscle_levels,
+    map_muscle_level,
+    ms_to_samples,
 )
 
 from emg_rover.models import EnvelopeSamplePair
 
+LOW_THRESHOLD = 0.3
+HIGH_THRESHOLD = 0.7
+
+REST_VALUE = 0.1
+LOW_VALUE = 0.5
+HIGH_VALUE = 0.8
+
 
 def make_sample(
-        ch1: float = 0.1,
-        ch2: float = 0.1,
+        ch1: object = REST_VALUE,
+        ch2: float = REST_VALUE,
         sequence: int = 0,
         missing_before: int = 0,
         restart: bool = False,
 ) -> EnvelopeSamplePair:
     return EnvelopeSamplePair(
-        ch1=ch1,
+        ch1=cast(float, ch1),
         ch2=ch2,
         sequence=sequence,
         sample_index=sequence,
@@ -31,42 +41,106 @@ def make_sample(
 
 
 def make_fsm(
-        confirmation_samples: int = 40,
-        release_samples: int = 1,
+        confirmation_samples: int = 3,
+        release_samples: int = 2,
 ) -> MotorFSM:
     return MotorFSM(
-        ch1_low_threshold=0.3,
-        ch1_high_threshold=0.7,
-        ch2_low_threshold=0.3,
-        ch2_high_threshold=0.7,
+        ch1_low_threshold=LOW_THRESHOLD,
+        ch1_high_threshold=HIGH_THRESHOLD,
         confirmation_samples=confirmation_samples,
         release_samples=release_samples,
     )
+
+
+def commands_seen(
+        fsm: MotorFSM,
+        values: list[float]
+) -> list[MotorCommand]:
+    seen = []
+
+    for index, value in enumerate(values):
+        command = fsm.process(
+            make_sample(ch1=value, sequence=index)
+        )
+
+        if not seen or seen[-1] != command:
+            seen.append(command)
+
+    return seen
+
+
+def ramp(
+        start: float,
+        stop: float,
+        count: int
+) -> list[float]:
+    return [
+        start + (stop - start) * index / (count - 1)
+        for index in range(count)
+    ]
+
+
+def rippled_level(
+        level: float,
+        seconds: int = 10,
+        relative_ripple: float = 0.15,
+        seed: int = 1,
+) -> list[float]:
+    sampling_rate = 2000
+    rng = random.Random(seed)
+
+    rho = math.exp(-1 / 21.2)
+    gain = math.sqrt(1 - rho ** 2)
+
+    noise = 0.0
+    values = []
+
+    for _ in range(seconds * sampling_rate):
+        noise = rho * noise + gain * rng.gauss(0, 1)
+        values.append(level * (1 + relative_ripple * noise))
+
+    return values
 
 
 class TestClassifyMuscleLevel(unittest.TestCase):
 
     def test_rest(self):
         self.assertEqual(
-            classify_muscle_level(0.1, 0.3, 0.7),
+            classify_muscle_level(
+                REST_VALUE,
+                LOW_THRESHOLD,
+                HIGH_THRESHOLD
+            ),
             MuscleLevel.REST,
         )
 
     def test_low_at_lower_boundary(self):
         self.assertEqual(
-            classify_muscle_level(0.3, 0.3, 0.7),
+            classify_muscle_level(
+                LOW_THRESHOLD,
+                LOW_THRESHOLD,
+                HIGH_THRESHOLD
+            ),
             MuscleLevel.LOW,
         )
 
     def test_low_between_thresholds(self):
         self.assertEqual(
-            classify_muscle_level(0.5, 0.3, 0.7),
+            classify_muscle_level(
+                LOW_VALUE,
+                LOW_THRESHOLD,
+                HIGH_THRESHOLD
+            ),
             MuscleLevel.LOW,
         )
 
     def test_high_at_upper_boundary(self):
         self.assertEqual(
-            classify_muscle_level(0.7, 0.3, 0.7),
+            classify_muscle_level(
+                HIGH_THRESHOLD,
+                LOW_THRESHOLD,
+                HIGH_THRESHOLD
+            ),
             MuscleLevel.HIGH,
         )
 
@@ -81,41 +155,55 @@ class TestClassifyMuscleLevel(unittest.TestCase):
         for low, high in invalid_pairs:
             with self.subTest(low=low, high=high):
                 with self.assertRaises(ValueError):
-                    classify_muscle_level(0.5, low, high)
+                    classify_muscle_level(
+                        0.5,
+                        low,
+                        high
+                    )
 
-    def test_invalid_envelope_values(self):
-        invalid_values = (
+    def test_invalid_values(self):
+        invalid_values: tuple[object, ...] = (
             float("nan"),
             float("inf"),
             float("-inf"),
             "invalid",
             True,
+            None,
         )
 
         for value in invalid_values:
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
-                    classify_muscle_level(value, 0.3, 0.7)
+                    classify_muscle_level(
+                        cast(float, value),
+                        LOW_THRESHOLD,
+                        HIGH_THRESHOLD
+                    )
 
 
-class TestMapMuscleLevels(unittest.TestCase):
+class TestMapMuscleLevel(unittest.TestCase):
 
-    def test_all_combinations(self):
-        expected = {
-            (MuscleLevel.REST, MuscleLevel.REST): MotorCommand.STOP,
-            (MuscleLevel.LOW, MuscleLevel.REST): MotorCommand.FORWARD,
-            (MuscleLevel.HIGH, MuscleLevel.REST): MotorCommand.REVERSE,
-            (MuscleLevel.REST, MuscleLevel.LOW): MotorCommand.LEFT,
-            (MuscleLevel.REST, MuscleLevel.HIGH): MotorCommand.RIGHT,
-            (MuscleLevel.LOW, MuscleLevel.LOW): MotorCommand.STOP,
-            (MuscleLevel.LOW, MuscleLevel.HIGH): MotorCommand.STOP,
-            (MuscleLevel.HIGH, MuscleLevel.LOW): MotorCommand.STOP,
-            (MuscleLevel.HIGH, MuscleLevel.HIGH): MotorCommand.STOP,
-        }
+    def test_rest_maps_to_stop(self):
+        self.assertEqual(
+            map_muscle_level(MuscleLevel.REST),
+            MotorCommand.STOP,
+        )
 
-        for levels, command in expected.items():
-            with self.subTest(levels=levels):
-                self.assertEqual(map_muscle_levels(*levels), command)
+    def test_low_maps_to_forward(self):
+        self.assertEqual(
+            map_muscle_level(MuscleLevel.LOW),
+            MotorCommand.FORWARD,
+        )
+
+    def test_high_maps_to_reverse(self):
+        self.assertEqual(
+            map_muscle_level(MuscleLevel.HIGH),
+            MotorCommand.REVERSE,
+        )
+
+    def test_invalid_level(self):
+        with self.assertRaises(ValueError):
+            map_muscle_level(cast(MuscleLevel, None))
 
 
 class TestMotorFSM(unittest.TestCase):
@@ -123,210 +211,400 @@ class TestMotorFSM(unittest.TestCase):
     def test_initial_command_is_stop(self):
         fsm = make_fsm()
 
-        self.assertEqual(fsm.current_command, MotorCommand.STOP)
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.STOP,
+        )
 
     def test_forward_command(self):
         fsm = make_fsm(confirmation_samples=1)
 
-        result = fsm.process(make_sample(ch1=0.5))
+        result = fsm.process(
+            make_sample(ch1=LOW_VALUE)
+        )
 
         self.assertEqual(result, MotorCommand.FORWARD)
 
     def test_reverse_command(self):
         fsm = make_fsm(confirmation_samples=1)
 
-        result = fsm.process(make_sample(ch1=0.8))
+        result = fsm.process(
+            make_sample(ch1=HIGH_VALUE)
+        )
 
         self.assertEqual(result, MotorCommand.REVERSE)
 
-    def test_left_command(self):
-        fsm = make_fsm(confirmation_samples=1)
-
-        result = fsm.process(make_sample(ch2=0.5))
-
-        self.assertEqual(result, MotorCommand.LEFT)
-
-    def test_right_command(self):
-        fsm = make_fsm(confirmation_samples=1)
-
-        result = fsm.process(make_sample(ch2=0.8))
-
-        self.assertEqual(result, MotorCommand.RIGHT)
-
     def test_command_requires_confirmation(self):
         fsm = make_fsm(confirmation_samples=3)
-        sample = make_sample(ch1=0.5)
+
+        sample = make_sample(ch1=LOW_VALUE)
 
         self.assertEqual(fsm.process(sample), MotorCommand.STOP)
         self.assertEqual(fsm.process(sample), MotorCommand.STOP)
         self.assertEqual(fsm.process(sample), MotorCommand.FORWARD)
 
-    def test_current_command_remains_during_transition(self):
+    def test_forward_to_reverse_transition(self):
         fsm = make_fsm(confirmation_samples=2)
 
-        forward_sample = make_sample(ch1=0.5)
-        left_sample = make_sample(ch2=0.5)
+        forward = make_sample(ch1=LOW_VALUE)
+        reverse = make_sample(ch1=HIGH_VALUE)
 
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
+        fsm.process(forward)
+        fsm.process(forward)
 
-        self.assertEqual(fsm.current_command, MotorCommand.FORWARD)
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.FORWARD,
+        )
 
-        self.assertEqual(fsm.process(left_sample), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(left_sample), MotorCommand.LEFT)
+        self.assertEqual(
+            fsm.process(reverse),
+            MotorCommand.FORWARD,
+        )
 
-    def test_candidate_resets_when_command_changes(self):
+        self.assertEqual(
+            fsm.process(reverse),
+            MotorCommand.REVERSE,
+        )
+
+    def test_reverse_to_forward_transition(self):
         fsm = make_fsm(confirmation_samples=2)
 
-        forward_sample = make_sample(ch1=0.5)
-        left_sample = make_sample(ch2=0.5)
-        right_sample = make_sample(ch2=0.8)
+        reverse = make_sample(ch1=HIGH_VALUE)
+        forward = make_sample(ch1=LOW_VALUE)
 
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
-        fsm.process(left_sample)
+        fsm.process(reverse)
+        fsm.process(reverse)
+
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.REVERSE,
+        )
+
+        self.assertEqual(
+            fsm.process(forward),
+            MotorCommand.REVERSE,
+        )
+
+        self.assertEqual(
+            fsm.process(forward),
+            MotorCommand.FORWARD,
+        )
+
+    def test_candidate_changes_when_requested_command_changes(self):
+        fsm = make_fsm(confirmation_samples=2)
+
+        low = make_sample(ch1=LOW_VALUE)
+        high = make_sample(ch1=HIGH_VALUE)
+
+        fsm.process(low)
+        fsm.process(high)
+
+        self.assertEqual(
+            fsm.candidate_command,
+            MotorCommand.REVERSE,
+        )
+        self.assertEqual(fsm.candidate_count, 1)
+
+        fsm.process(low)
+
+        self.assertEqual(
+            fsm.candidate_command,
+            MotorCommand.FORWARD,
+        )
+        self.assertEqual(fsm.candidate_count, 1)
+
+        fsm.process(high)
+
+        self.assertEqual(
+            fsm.candidate_command,
+            MotorCommand.REVERSE,
+        )
+        self.assertEqual(fsm.candidate_count, 1)
+
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.STOP,
+        )
+
+        self.assertEqual(
+            fsm.process(high),
+            MotorCommand.REVERSE,
+        )
+
+    def test_returning_to_current_command_cancels_candidate(self):
+        fsm = make_fsm(confirmation_samples=2)
+
+        low = make_sample(ch1=LOW_VALUE)
+        high = make_sample(ch1=HIGH_VALUE)
+
+        fsm.process(low)
+        fsm.process(low)
+
+        self.assertEqual(
+            fsm.current_command,
+            MotorCommand.FORWARD,
+        )
+
+        fsm.process(high)
 
         self.assertEqual(fsm.candidate_count, 1)
 
-        fsm.process(right_sample)
-
-        self.assertEqual(fsm.candidate_command, MotorCommand.RIGHT)
-        self.assertEqual(fsm.candidate_count, 1)
-        self.assertEqual(fsm.process(right_sample), MotorCommand.RIGHT)
-
-    def test_returning_to_current_command_resets_candidate(self):
-        fsm = make_fsm(confirmation_samples=2)
-
-        forward_sample = make_sample(ch1=0.5)
-        left_sample = make_sample(ch2=0.5)
-
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
-        fsm.process(left_sample)
-
-        self.assertEqual(fsm.candidate_count, 1)
-
-        fsm.process(forward_sample)
+        self.assertEqual(
+            fsm.process(low),
+            MotorCommand.FORWARD,
+        )
 
         self.assertIsNone(fsm.candidate_command)
         self.assertEqual(fsm.candidate_count, 0)
 
-        self.assertEqual(fsm.process(left_sample), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(left_sample), MotorCommand.LEFT)
+    def test_ch2_does_not_affect_forward_command(self):
+        ch2_values = (
+            REST_VALUE,
+            LOW_VALUE,
+            HIGH_VALUE,
+            float("nan"),
+            float("inf"),
+        )
 
-    def test_stop_is_immediate(self):
-        fsm = make_fsm(confirmation_samples=2)
+        for ch2 in ch2_values:
+            with self.subTest(ch2=ch2):
+                fsm = make_fsm(confirmation_samples=1)
 
-        forward_sample = make_sample(ch1=0.5)
-        left_sample = make_sample(ch2=0.5)
-        rest_sample = make_sample()
+                result = fsm.process(
+                    make_sample(
+                        ch1=LOW_VALUE,
+                        ch2=ch2,
+                    )
+                )
 
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
-        fsm.process(left_sample)
+                self.assertEqual(
+                    result,
+                    MotorCommand.FORWARD,
+                )
 
-        result = fsm.process(rest_sample)
-
-        self.assertEqual(result, MotorCommand.STOP)
-        self.assertEqual(fsm.current_command, MotorCommand.STOP)
-        self.assertIsNone(fsm.candidate_command)
-        self.assertEqual(fsm.candidate_count, 0)
-
-    def test_ambiguous_gesture_stops(self):
+    def test_ch2_does_not_affect_reverse_command(self):
         fsm = make_fsm(confirmation_samples=1)
 
-        fsm.process(make_sample(ch1=0.5))
+        result = fsm.process(
+            make_sample(
+                ch1=HIGH_VALUE,
+                ch2=REST_VALUE,
+            )
+        )
 
-        result = fsm.process(make_sample(ch1=0.5, ch2=0.5))
+        self.assertEqual(result, MotorCommand.REVERSE)
+
+    def test_ch2_does_not_affect_stop(self):
+        fsm = make_fsm(confirmation_samples=1)
+
+        result = fsm.process(
+            make_sample(
+                ch1=REST_VALUE,
+                ch2=HIGH_VALUE,
+            )
+        )
 
         self.assertEqual(result, MotorCommand.STOP)
+
+    def test_invalid_ch1_stops_and_resets_fsm(self):
+        invalid_values: tuple[object, ...] = (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "invalid",
+            True,
+            None,
+        )
+
+        for value in invalid_values:
+            with self.subTest(value=value):
+                fsm = make_fsm(confirmation_samples=1)
+
+                fsm.process(
+                    make_sample(ch1=LOW_VALUE)
+                )
+
+                self.assertEqual(
+                    fsm.current_command,
+                    MotorCommand.FORWARD,
+                )
+
+                result = fsm.process(
+                    make_sample(ch1=value)
+                )
+
+                self.assertEqual(result, MotorCommand.STOP)
+                self.assertEqual(
+                    fsm.current_command,
+                    MotorCommand.STOP,
+                )
 
     def test_missing_samples_stop_and_reset_state(self):
-        fsm = make_fsm(confirmation_samples=2)
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=100,
+        )
 
-        forward_sample = make_sample(ch1=0.5)
+        fsm.process(make_sample(ch1=LOW_VALUE))
 
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
-
-        result = fsm.process(make_sample(ch1=0.5, missing_before=1))
+        result = fsm.process(
+            make_sample(
+                ch1=LOW_VALUE,
+                missing_before=1,
+            )
+        )
 
         self.assertEqual(result, MotorCommand.STOP)
         self.assertEqual(fsm.current_command, MotorCommand.STOP)
         self.assertIsNone(fsm.candidate_command)
         self.assertEqual(fsm.candidate_count, 0)
+        self.assertEqual(fsm.stop_count, 0)
 
     def test_restart_stops_and_resets_state(self):
-        fsm = make_fsm(confirmation_samples=2)
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=100,
+        )
 
-        forward_sample = make_sample(ch1=0.5)
+        fsm.process(make_sample(ch1=HIGH_VALUE))
 
-        fsm.process(forward_sample)
-        fsm.process(forward_sample)
-
-        result = fsm.process(make_sample(ch1=0.5, restart=True))
+        result = fsm.process(
+            make_sample(
+                ch1=HIGH_VALUE,
+                restart=True,
+            )
+        )
 
         self.assertEqual(result, MotorCommand.STOP)
         self.assertEqual(fsm.current_command, MotorCommand.STOP)
         self.assertIsNone(fsm.candidate_command)
         self.assertEqual(fsm.candidate_count, 0)
 
-    def test_invalid_ch1_thresholds(self):
-        invalid_pairs = (
-            (0.8, 0.3),
-            (float("nan"), 0.7),
-            (0.3, float("inf")),
+    def test_reset_clears_all_state(self):
+        fsm = make_fsm(confirmation_samples=2)
+
+        fsm.process(make_sample(ch1=LOW_VALUE))
+
+        self.assertEqual(fsm.candidate_count, 1)
+
+        fsm.reset()
+
+        self.assertEqual(fsm.current_command, MotorCommand.STOP)
+        self.assertIsNone(fsm.candidate_command)
+        self.assertEqual(fsm.candidate_count, 0)
+        self.assertEqual(fsm.stop_count, 0)
+
+
+class TestReleaseDebounce(unittest.TestCase):
+
+    def test_short_rest_does_not_stop(self):
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=3,
         )
 
-        for low, high in invalid_pairs:
-            with self.subTest(low=low, high=high):
-                with self.assertRaises(ValueError):
-                    MotorFSM(low, high, 0.3, 0.7)
-
-    def test_invalid_ch2_thresholds(self):
-        invalid_pairs = (
-            (0.8, 0.3),
-            (float("nan"), 0.7),
-            (0.3, float("inf")),
+        self.assertEqual(
+            fsm.process(make_sample(ch1=LOW_VALUE)),
+            MotorCommand.FORWARD,
         )
 
-        for low, high in invalid_pairs:
-            with self.subTest(low=low, high=high):
-                with self.assertRaises(ValueError):
-                    MotorFSM(0.3, 0.7, low, high)
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.FORWARD,
+        )
 
-    def test_invalid_confirmation_samples(self):
-        for value in (0, -1, 1.5, True):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    make_fsm(confirmation_samples=value)
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.FORWARD,
+        )
 
-    def test_non_finite_sample_stops_and_resets_fsm(self):
-        fsm = make_fsm(confirmation_samples=1)
+    def test_long_rest_stops(self):
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=3,
+        )
 
-        fsm.process(make_sample(ch1=0.5))
+        fsm.process(make_sample(ch1=LOW_VALUE))
+
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.FORWARD,
+        )
+
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.FORWARD,
+        )
+
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.STOP,
+        )
+
+    def test_rest_samples_must_be_consecutive(self):
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=3,
+        )
+
+        fsm.process(make_sample(ch1=LOW_VALUE))
+
+        fsm.process(make_sample(ch1=REST_VALUE))
+        fsm.process(make_sample(ch1=REST_VALUE))
+
+        self.assertEqual(
+            fsm.process(make_sample(ch1=LOW_VALUE)),
+            MotorCommand.FORWARD,
+        )
+
+        self.assertEqual(fsm.stop_count, 0)
+
+        fsm.process(make_sample(ch1=REST_VALUE))
+        fsm.process(make_sample(ch1=REST_VALUE))
 
         self.assertEqual(fsm.current_command, MotorCommand.FORWARD)
 
-        result = fsm.process(make_sample(ch1=float("nan")))
+        self.assertEqual(
+            fsm.process(make_sample(ch1=REST_VALUE)),
+            MotorCommand.STOP,
+        )
 
-        self.assertEqual(result, MotorCommand.STOP)
-        self.assertEqual(fsm.current_command, MotorCommand.STOP)
-        self.assertIsNone(fsm.candidate_command)
-        self.assertEqual(fsm.candidate_count, 0)
+    def test_new_contraction_cancels_release_count(self):
+        fsm = make_fsm(
+            confirmation_samples=1,
+            release_samples=3,
+        )
+
+        fsm.process(make_sample(ch1=LOW_VALUE))
+        fsm.process(make_sample(ch1=REST_VALUE))
+        fsm.process(make_sample(ch1=REST_VALUE))
+
+        self.assertEqual(fsm.stop_count, 2)
+
+        self.assertEqual(
+            fsm.process(make_sample(ch1=HIGH_VALUE)),
+            MotorCommand.REVERSE,
+        )
+
+        self.assertEqual(fsm.stop_count, 0)
 
 
-class TestDefaults(unittest.TestCase):
+class TestDefaultsAndValidation(unittest.TestCase):
 
     def test_default_timing(self):
-        fsm = MotorFSM(0.3, 0.7, 0.3, 0.7)
+        fsm = MotorFSM(
+            LOW_THRESHOLD,
+            HIGH_THRESHOLD,
+        )
 
         self.assertEqual(fsm.confirmation_samples, 500)
         self.assertEqual(fsm.release_samples, 100)
 
     def test_from_ms(self):
         fsm = MotorFSM.from_ms(
-            0.3, 0.7, 0.3, 0.7,
+            LOW_THRESHOLD,
+            HIGH_THRESHOLD,
             confirm_ms=100,
             release_ms=20,
         )
@@ -334,149 +612,112 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(fsm.confirmation_samples, 200)
         self.assertEqual(fsm.release_samples, 40)
 
-    def test_invalid_release_samples(self):
-        for value in (0, -1, 1.5, True):
-            with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    make_fsm(release_samples=value)
+    def test_ms_to_samples(self):
+        self.assertEqual(ms_to_samples(250), 500)
+        self.assertEqual(ms_to_samples(50), 100)
+        self.assertEqual(ms_to_samples(100, 1000), 100)
 
-
-class TestReleaseDebounce(unittest.TestCase):
-
-    def test_short_dip_does_not_stop(self):
-        fsm = make_fsm(confirmation_samples=1, release_samples=3)
-
-        self.assertEqual(fsm.process(make_sample(ch1=0.5)), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(make_sample()), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(make_sample()), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(make_sample(ch1=0.5)), MotorCommand.FORWARD)
-
-    def test_dips_must_be_consecutive_to_stop(self):
-        fsm = make_fsm(confirmation_samples=1, release_samples=3)
-
-        fsm.process(make_sample(ch1=0.5))
-
-        for _ in range(5):
-            fsm.process(make_sample())
-            fsm.process(make_sample())
-
-            result = fsm.process(make_sample(ch1=0.5))
-
-            self.assertEqual(result, MotorCommand.FORWARD)
-
-    def test_long_rest_stops(self):
-        fsm = make_fsm(confirmation_samples=1, release_samples=3)
-
-        fsm.process(make_sample(ch1=0.5))
-
-        self.assertEqual(fsm.process(make_sample()), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(make_sample()), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(make_sample()), MotorCommand.STOP)
-        self.assertEqual(fsm.current_command, MotorCommand.STOP)
-
-    def test_gap_stops_even_with_long_release(self):
-        fsm = make_fsm(confirmation_samples=1, release_samples=100)
-
-        fsm.process(make_sample(ch1=0.5))
-
-        result = fsm.process(make_sample(ch1=0.5, missing_before=1))
-
-        self.assertEqual(result, MotorCommand.STOP)
-        self.assertEqual(fsm.current_command, MotorCommand.STOP)
-
-    def test_restart_stops_even_with_long_release(self):
-        fsm = make_fsm(confirmation_samples=1, release_samples=100)
-
-        fsm.process(make_sample(ch1=0.5))
-
-        result = fsm.process(make_sample(ch1=0.5, restart=True))
-
-        self.assertEqual(result, MotorCommand.STOP)
-
-    def test_stop_dip_resets_candidate_confirmation(self):
-        fsm = make_fsm(
-            confirmation_samples=3,
-            release_samples=3,
+    def test_invalid_milliseconds(self):
+        invalid_values: tuple[object, ...] = (
+            0,
+            -1,
+            float("nan"),
+            float("inf"),
+            True,
         )
 
-        forward = make_sample(ch1=0.5)
-        left = make_sample(ch2=0.5)
-        rest = make_sample()
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ms_to_samples(cast(float, value))
 
-        for _ in range(3):
-            fsm.process(forward)
+    def test_invalid_sampling_rate(self):
+        invalid_values: tuple[object, ...] = (
+            0,
+            -1,
+            2000.5,
+            True,
+        )
 
-        self.assertEqual(fsm.current_command, MotorCommand.FORWARD)
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    ms_to_samples(100, cast(int, value))
 
-        fsm.process(left)
+    def test_invalid_fsm_thresholds(self):
+        invalid_pairs = (
+            (0.8, 0.3),
+            (0.3, 0.3),
+            (float("nan"), 0.7),
+            (0.3, float("inf")),
+        )
 
-        self.assertEqual(fsm.candidate_count, 1)
+        for low, high in invalid_pairs:
+            with self.subTest(low=low, high=high):
+                with self.assertRaises(ValueError):
+                    MotorFSM(low, high)
 
-        fsm.process(rest)
+    def test_invalid_confirmation_samples(self):
+        invalid_values: tuple[object, ...] = (
+            0,
+            -1,
+            1.5,
+            True,
+        )
 
-        self.assertIsNone(fsm.candidate_command)
-        self.assertEqual(fsm.candidate_count, 0)
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    make_fsm(
+                        confirmation_samples=cast(int, value)
+                    )
 
-        self.assertEqual(fsm.process(left), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(left), MotorCommand.FORWARD)
-        self.assertEqual(fsm.process(left), MotorCommand.LEFT)
+    def test_invalid_release_samples(self):
+        invalid_values: tuple[object, ...] = (
+            0,
+            -1,
+            1.5,
+            True,
+        )
 
-
-def ramp(start: float, stop: float, count: int):
-    return [
-        start + (stop - start) * i / (count - 1)
-        for i in range(count)
-    ]
-
-
-def commands_seen(fsm: MotorFSM, values):
-    seen = []
-
-    for i, value in enumerate(values):
-        command = fsm.process(make_sample(ch1=value, sequence=i))
-
-        if not seen or seen[-1] != command:
-            seen.append(command)
-
-    return seen
-
-
-def rippled_level(
-        level: float,
-        seconds: int = 10,
-        relative_ripple: float = 0.15,
-        seed: int = 1,
-):
-    fs = 2000
-    rng = random.Random(seed)
-    rho = math.exp(-1 / 21.2)
-    gain = math.sqrt(1 - rho ** 2)
-
-    noise = 0.0
-    values = []
-
-    for _ in range(seconds * fs):
-        noise = rho * noise + gain * rng.gauss(0, 1)
-        values.append(level * (1 + relative_ripple * noise))
-
-    return values
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    make_fsm(
+                        release_samples=cast(int, value)
+                    )
 
 
 class TestRealisticWaveforms(unittest.TestCase):
 
-    def new_fsm(self) -> MotorFSM:
-        return MotorFSM(0.3, 0.7, 0.3, 0.7)
+    @staticmethod
+    def new_fsm() -> MotorFSM:
+        return MotorFSM(
+            LOW_THRESHOLD,
+            HIGH_THRESHOLD,
+        )
 
-    def test_ramp_up_to_strong_grip_never_flashes_forward(self):
-        values = [0.0] * 200 + ramp(0.0, 1.0, 300) + [1.0] * 1000
+    def test_ramp_to_strong_contraction_does_not_trigger_forward(self):
+        values = (
+                [REST_VALUE] * 200
+                + ramp(REST_VALUE, 1.0, 300)
+                + [1.0] * 1000
+        )
 
         self.assertEqual(
             commands_seen(self.new_fsm(), values),
-            [MotorCommand.STOP, MotorCommand.REVERSE],
+            [
+                MotorCommand.STOP,
+                MotorCommand.REVERSE,
+            ],
         )
 
-    def test_release_from_strong_grip_never_flashes_forward(self):
-        values = [1.0] * 1200 + ramp(1.0, 0.0, 300) + [0.0] * 400
+    def test_release_from_strong_contraction_does_not_trigger_forward(self):
+        values = (
+                [1.0] * 1200
+                + ramp(1.0, REST_VALUE, 300)
+                + [REST_VALUE] * 400
+        )
 
         self.assertEqual(
             commands_seen(self.new_fsm(), values),
@@ -487,50 +728,62 @@ class TestRealisticWaveforms(unittest.TestCase):
             ],
         )
 
-    def test_light_grip_with_ripple_is_steady(self):
-        values = rippled_level(0.5, seconds=10, relative_ripple=0.15)
-
-        fsm = self.new_fsm()
-        commands = []
-
-        for i, value in enumerate(values):
-            commands.append(
-                fsm.process(make_sample(ch1=value, sequence=i))
-            )
-
-        changes = sum(
-            a != b for a, b in zip(commands, commands[1:])
+    def test_light_contraction_with_ripple_is_steady(self):
+        values = rippled_level(
+            LOW_VALUE,
+            seconds=10,
+            relative_ripple=0.15,
         )
 
-        forward_share = commands.count(
-            MotorCommand.FORWARD
-        ) / len(commands)
+        fsm = self.new_fsm()
+
+        commands = [
+            fsm.process(
+                make_sample(ch1=value, sequence=index)
+            )
+            for index, value in enumerate(values)
+        ]
+
+        changes = sum(
+            first != second
+            for first, second in zip(commands, commands[1:])
+        )
+
+        forward_share = (
+                commands.count(MotorCommand.FORWARD) / len(commands)
+        )
 
         self.assertLessEqual(changes, 3)
         self.assertGreaterEqual(forward_share, 0.90)
 
-    def test_stop_after_relaxing_is_fast(self):
+    def test_stop_after_relaxing(self):
         fsm = self.new_fsm()
 
-        for i in range(1500):
-            fsm.process(make_sample(ch1=0.5, sequence=i))
+        for index in range(1500):
+            fsm.process(
+                make_sample(ch1=LOW_VALUE, sequence=index)
+            )
 
         self.assertEqual(
             fsm.current_command,
-            MotorCommand.FORWARD
+            MotorCommand.FORWARD,
         )
 
         samples_until_stop = 0
 
-        for i in range(1500, 1900):
+        for index in range(1500, 1900):
             samples_until_stop += 1
 
-            if fsm.process(make_sample(ch1=0.0, sequence=i)) == MotorCommand.STOP:
+            result = fsm.process(
+                make_sample(ch1=REST_VALUE, sequence=index)
+            )
+
+            if result == MotorCommand.STOP:
                 break
 
         self.assertLessEqual(
             samples_until_stop,
-            fsm.release_samples
+            fsm.release_samples,
         )
 
 

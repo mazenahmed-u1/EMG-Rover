@@ -1,265 +1,170 @@
 
 #include <Arduino.h>
-#include <BluetoothSerial.h>
-
-#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error Bluetooth is not enabled
-#endif
-
-#if !defined(CONFIG_BT_SPP_ENABLED)
-#error Bluetooth SPP is not enabled
-#endif
+#include "BluetoothSerial.h"
 
 BluetoothSerial SerialBT;
 
-constexpr char BT_DEVICE_NAME[] = "MyoDrive-ESP32";
+const char *BT_DEVICE_NAME = "EMG-Rover";
 
-constexpr uint32_t SERIAL_BAUDRATE = 115200;
-constexpr uint32_t COMMAND_TIMEOUT_MS = 2000;
+const uint8_t IN1_PIN = 25;
+const uint8_t IN2_PIN = 26;
+const uint8_t IN3_PIN = 33;
+const uint8_t IN4_PIN = 27;
 
-constexpr uint8_t IN_PINS[4] = {25, 26, 27, 33};
+const uint32_t HEARTBEAT_TIMEOUT_MS = 1500;
 
-constexpr uint32_t PWM_FREQUENCY = 1000;
-constexpr uint8_t PWM_RESOLUTION = 8;
-
-constexpr uint8_t DRIVE_DUTY = 255;
-constexpr uint8_t TURN_DUTY = 150;
-
-constexpr uint8_t P_STOP = 0b0000;
-constexpr uint8_t P_FORWARD = 0b0101;
-constexpr uint8_t P_REVERSE = 0b1010;
-constexpr uint8_t P_LEFT = 0b0110;
-constexpr uint8_t P_RIGHT = 0b1001;
-
-char currentCommand = 'S';
-
-bool outputsReady = false;
-bool wasConnected = false;
-bool commandArmed = false;
-
+bool armed = false;
 uint32_t lastHeartbeat = 0;
 
 
-bool initializeMotorOutputs() {
-    for (uint8_t pin : IN_PINS) {
-        pinMode(pin, OUTPUT);
-        digitalWrite(pin, LOW);
-    }
-
-    for (uint8_t pin : IN_PINS) {
-        if (!ledcAttach(pin, PWM_FREQUENCY, PWM_RESOLUTION)) {
-            Serial.printf("LEDC initialization failed on GPIO %u\n", pin);
-            return false;
-        }
-
-        ledcWrite(pin, 0);
-    }
-
-    outputsReady = true;
-    return true;
-}
-
-
-void writePattern(uint8_t pattern, uint8_t duty) {
-    if (!outputsReady) {
-        return;
-    }
-
-    for (uint8_t i = 0; i < 4; i++) {
-        bool active = (pattern & (1U << (3U - i))) != 0;
-
-        ledcWrite(
-            IN_PINS[i],
-            active ? duty : 0
-        );
-    }
-}
-
-
 void stopMotors() {
-    if (outputsReady) {
-        writePattern(P_STOP, 0);
-    } else {
-        for (uint8_t pin : IN_PINS) {
-            digitalWrite(pin, LOW);
-        }
-    }
-
-    currentCommand = 'S';
+    digitalWrite(IN1_PIN, LOW);
+    digitalWrite(IN2_PIN, LOW);
+    digitalWrite(IN3_PIN, LOW);
+    digitalWrite(IN4_PIN, LOW);
 }
 
 
-void applyCommand(char command) {
-    if (!commandArmed) {
-        return;
-    }
-
-    if (command == currentCommand) {
-        return;
-    }
-
-    uint8_t pattern;
-    uint8_t duty;
-
-    switch (command) {
-        case 'F':
-            pattern = P_FORWARD;
-            duty = DRIVE_DUTY;
-            break;
-
-        case 'B':
-            pattern = P_REVERSE;
-            duty = DRIVE_DUTY;
-            break;
-
-        case 'L':
-            pattern = P_LEFT;
-            duty = TURN_DUTY;
-            break;
-
-        case 'R':
-            pattern = P_RIGHT;
-            duty = TURN_DUTY;
-            break;
-
-        default:
-            return;
-    }
-
-    writePattern(P_STOP, 0);
-    delay(5);
-
-    writePattern(pattern, duty);
-
-    currentCommand = command;
-
-    Serial.printf(
-        "Command: %c | IN1..IN4: %d%d%d%d | Duty: %u\n",
-        command,
-        (pattern >> 3) & 1,
-        (pattern >> 2) & 1,
-        (pattern >> 1) & 1,
-        pattern & 1,
-        duty
-    );
+void setMotorInputs(
+    bool in1,
+    bool in2,
+    bool in3,
+    bool in4
+) {
+    digitalWrite(IN1_PIN, in1);
+    digitalWrite(IN2_PIN, in2);
+    digitalWrite(IN3_PIN, in3);
+    digitalWrite(IN4_PIN, in4);
 }
 
 
-bool isMovementCommand(char command) {
-    return command == 'F' ||
-           command == 'B' ||
-           command == 'L' ||
-           command == 'R';
+void moveForward() {
+    setMotorInputs(1, 0, 1, 0);
+}
+
+
+void moveReverse() {
+    setMotorInputs(0, 1, 0, 1);
+}
+
+
+void turnLeft() {
+    setMotorInputs(0, 1, 1, 0);
+}
+
+
+void turnRight() {
+    setMotorInputs(1, 0, 0, 1);
+}
+
+
+void disarm() {
+    stopMotors();
+    armed = false;
+    lastHeartbeat = 0;
 }
 
 
 void handleCommand(char command) {
-    if (command == 'S') {
-        stopMotors();
 
-        commandArmed = true;
-        lastHeartbeat = millis();
+    uint32_t now = millis();
 
-        Serial.println("STOP received - controller armed");
-        return;
+    switch (command) {
+
+        case 'S':
+            stopMotors();
+            armed = true;
+            lastHeartbeat = now;
+            break;
+
+        case 'H':
+            if (armed) {
+                lastHeartbeat = now;
+            }
+            break;
+
+        case 'F':
+        case 'B':
+        case 'L':
+        case 'R':
+
+            if (!armed) {
+                stopMotors();
+                return;
+            }
+
+            if (now - lastHeartbeat >= HEARTBEAT_TIMEOUT_MS) {
+                disarm();
+                return;
+            }
+
+            lastHeartbeat = now;
+
+            switch (command) {
+
+                case 'F':
+                    moveForward();
+                    break;
+
+                case 'B':
+                    moveReverse();
+                    break;
+
+                case 'L':
+                    turnLeft();
+                    break;
+
+                case 'R':
+                    turnRight();
+                    break;
+            }
+
+            break;
+
+        default:
+            break;
     }
-
-    if (command == 'H') {
-        if (commandArmed) {
-            lastHeartbeat = millis();
-        }
-
-        return;
-    }
-
-    if (!isMovementCommand(command)) {
-        return;
-    }
-
-    if (!commandArmed) {
-        return;
-    }
-
-    lastHeartbeat = millis();
-    applyCommand(command);
 }
 
 
 void setup() {
-    Serial.begin(SERIAL_BAUDRATE);
 
-    Serial.println();
-    Serial.println("MyoDrive ESP32 starting...");
+    Serial.begin(115200);
 
-    if (!initializeMotorOutputs()) {
-        stopMotors();
-        Serial.println("Motor output initialization failed!");
-
-        while (true) {
-            stopMotors();
-            delay(1000);
-        }
-    }
+    pinMode(IN1_PIN, OUTPUT);
+    pinMode(IN2_PIN, OUTPUT);
+    pinMode(IN3_PIN, OUTPUT);
+    pinMode(IN4_PIN, OUTPUT);
 
     stopMotors();
 
     if (!SerialBT.begin(BT_DEVICE_NAME)) {
-        stopMotors();
-
-        Serial.println("Bluetooth initialization failed!");
-
-        while (true) {
-            stopMotors();
-            delay(1000);
-        }
+        Serial.println("Bluetooth initialization failed");
+        return;
     }
 
-    Serial.println("Bluetooth initialized.");
-    Serial.printf("Device name: %s\n", BT_DEVICE_NAME);
-    Serial.println("Waiting for Bluetooth connection...");
+    Serial.println("ESP32 ready");
+    Serial.println("Bluetooth started");
+    Serial.println(BT_DEVICE_NAME);
 }
 
 
 void loop() {
-    bool connected = SerialBT.connected();
 
-    if (!connected) {
-        if (wasConnected) {
-            stopMotors();
+    if (!SerialBT.hasClient()) {
 
-            commandArmed = false;
-            lastHeartbeat = 0;
-
-            Serial.println("Bluetooth disconnected - STOP");
+        if (armed) {
+            disarm();
         }
 
-        wasConnected = false;
-        delay(5);
         return;
     }
 
-    if (!wasConnected) {
-        stopMotors();
-
-        commandArmed = false;
-        lastHeartbeat = 0;
-
-        wasConnected = true;
-
-        Serial.println("Bluetooth connected.");
-        Serial.println("Waiting for STOP handshake...");
-    }
-
     while (SerialBT.available()) {
-        int incoming = SerialBT.read();
 
-        if (incoming < 0) {
-            break;
-        }
+        char command = static_cast<char>(SerialBT.read());
 
-        char command = static_cast<char>(incoming);
-
-        if (command == '\r' || command == '\n') {
+        if (command == '\n' || command == '\r') {
             continue;
         }
 
@@ -267,16 +172,11 @@ void loop() {
     }
 
     if (
-        commandArmed &&
-        millis() - lastHeartbeat > COMMAND_TIMEOUT_MS
+        armed &&
+        millis() - lastHeartbeat >= HEARTBEAT_TIMEOUT_MS
     ) {
-        stopMotors();
-        commandArmed = false;
-        lastHeartbeat = 0;
-
-        Serial.println("Heartbeat timeout - STOP - DISARMED");
+        disarm();
+        Serial.println("Heartbeat timeout - motors stopped");
     }
-
-    delay(2);
 }
 

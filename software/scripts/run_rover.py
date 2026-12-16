@@ -32,8 +32,6 @@ def parse_args():
 
     parser.add_argument("--ch1-low", type=float, required=True)
     parser.add_argument("--ch1-high", type=float, required=True)
-    parser.add_argument("--ch2-low", type=float, required=True)
-    parser.add_argument("--ch2-high", type=float, required=True)
 
     parser.add_argument("--confirm-ms", type=float, default=250)
     parser.add_argument("--release-ms", type=float, default=50)
@@ -114,8 +112,6 @@ def main():
         motor_fsm = MotorFSM.from_ms(
             ch1_low_threshold=args.ch1_low,
             ch1_high_threshold=args.ch1_high,
-            ch2_low_threshold=args.ch2_low,
-            ch2_high_threshold=args.ch2_high,
             confirm_ms=args.confirm_ms,
             release_ms=args.release_ms,
             sampling_rate=args.sampling_rate
@@ -161,6 +157,9 @@ def main():
                 logger.info("Arduino: %s", args.serial_port)
                 logger.info("ESP32 Bluetooth: %s", args.bluetooth_port)
                 logger.info("Sampling rate: %s Hz", args.sampling_rate)
+                logger.info("Input channel: A1")
+                logger.info("Low threshold: %s", args.ch1_low)
+                logger.info("High threshold: %s", args.ch1_high)
 
                 stream_active = False
                 last_sample_time = time.monotonic()
