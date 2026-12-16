@@ -1,27 +1,88 @@
 
-#include <Arduino.h>
-#include "BluetoothSerial.h"
+#include <WiFi.h>
 
-BluetoothSerial SerialBT;
+// ============================================================
+// MyoDrive - ESP32 Wi-Fi Motor Controller
+//
+// Communication:
+//   Wi-Fi Access Point + TCP Server
+//
+// Commands:
+//   F = Forward
+//   B = Backward
+//   L = Left
+//   R = Right
+//   S = Stop
+//   H = Heartbeat
+//
+// TCP:
+//   IP   = 192.168.4.1
+//   PORT = 3333
+// ============================================================
 
-const char *BT_DEVICE_NAME = "EMG-Rover";
 
-const uint8_t IN1_PIN = 25;
-const uint8_t IN2_PIN = 26;
-const uint8_t IN3_PIN = 33;
-const uint8_t IN4_PIN = 27;
+// ======================== Wi-Fi ==============================
 
-const uint32_t HEARTBEAT_TIMEOUT_MS = 1500;
+const char* WIFI_SSID = "MyoDrive-WiFi";
+const char* WIFI_PASSWORD = "MyoDrive2026";
 
-bool armed = false;
-uint32_t lastHeartbeat = 0;
+constexpr uint16_t TCP_PORT = 3333;
 
+IPAddress localIP(192, 168, 4, 1);
+IPAddress gateway(192, 168, 4, 1);
+IPAddress subnet(255, 255, 255, 0);
+
+WiFiServer tcpServer(TCP_PORT);
+WiFiClient tcpClient;
+
+
+// ======================== Motor Pins =========================
+//
+// Previous wiring:
+//
+// PC1 -> L298N IN1 -> GPIO 25
+// PC2 -> L298N IN2 -> GPIO 26
+// PC4 -> L298N IN3 -> GPIO 33
+// PC3 -> L298N IN4 -> GPIO 27
+//
+// Optocouplers are active HIGH.
+// ENA and ENB are permanently connected to 5V.
+//
+
+constexpr uint8_t MOTOR_IN1 = 25;
+constexpr uint8_t MOTOR_IN2 = 26;
+constexpr uint8_t MOTOR_IN3 = 33;
+constexpr uint8_t MOTOR_IN4 = 27;
+
+
+// ======================== Watchdog ===========================
+
+constexpr unsigned long FAILSAFE_TIMEOUT_MS = 1000;
+
+unsigned long lastHeartbeatMs = 0;
+
+bool clientConnected = false;
+
+
+// ======================== Commands ===========================
+
+enum class MotorCommand : uint8_t {
+    STOP,
+    FORWARD,
+    BACKWARD,
+    LEFT,
+    RIGHT
+};
+
+
+// ======================== Motor Control ======================
 
 void stopMotors() {
-    digitalWrite(IN1_PIN, LOW);
-    digitalWrite(IN2_PIN, LOW);
-    digitalWrite(IN3_PIN, LOW);
-    digitalWrite(IN4_PIN, LOW);
+
+    digitalWrite(MOTOR_IN1, LOW);
+    digitalWrite(MOTOR_IN2, LOW);
+    digitalWrite(MOTOR_IN3, LOW);
+    digitalWrite(MOTOR_IN4, LOW);
 }
 
 
@@ -31,152 +92,309 @@ void setMotorInputs(
     bool in3,
     bool in4
 ) {
-    digitalWrite(IN1_PIN, in1);
-    digitalWrite(IN2_PIN, in2);
-    digitalWrite(IN3_PIN, in3);
-    digitalWrite(IN4_PIN, in4);
-}
 
-
-void moveForward() {
-    setMotorInputs(1, 0, 1, 0);
-}
-
-
-void moveReverse() {
-    setMotorInputs(0, 1, 0, 1);
-}
-
-
-void turnLeft() {
-    setMotorInputs(0, 1, 1, 0);
-}
-
-
-void turnRight() {
-    setMotorInputs(1, 0, 0, 1);
-}
-
-
-void disarm() {
+    // Turn everything off before changing direction.
     stopMotors();
-    armed = false;
-    lastHeartbeat = 0;
+
+    digitalWrite(MOTOR_IN1, in1 ? HIGH : LOW);
+    digitalWrite(MOTOR_IN2, in2 ? HIGH : LOW);
+    digitalWrite(MOTOR_IN3, in3 ? HIGH : LOW);
+    digitalWrite(MOTOR_IN4, in4 ? HIGH : LOW);
 }
 
 
-void handleCommand(char command) {
-
-    uint32_t now = millis();
+void executeCommand(MotorCommand command) {
 
     switch (command) {
 
-        case 'S':
-            stopMotors();
-            armed = true;
-            lastHeartbeat = now;
+        case MotorCommand::FORWARD:
+
+            // IN1 IN2 IN3 IN4 = 1 0 1 0
+            setMotorInputs(HIGH, LOW, HIGH, LOW);
             break;
 
-        case 'H':
-            if (armed) {
-                lastHeartbeat = now;
-            }
+
+        case MotorCommand::BACKWARD:
+
+            // IN1 IN2 IN3 IN4 = 0 1 0 1
+            setMotorInputs(LOW, HIGH, LOW, HIGH);
             break;
 
-        case 'F':
-        case 'B':
-        case 'L':
-        case 'R':
 
-            if (!armed) {
-                stopMotors();
-                return;
-            }
+        case MotorCommand::LEFT:
 
-            if (now - lastHeartbeat >= HEARTBEAT_TIMEOUT_MS) {
-                disarm();
-                return;
-            }
-
-            lastHeartbeat = now;
-
-            switch (command) {
-
-                case 'F':
-                    moveForward();
-                    break;
-
-                case 'B':
-                    moveReverse();
-                    break;
-
-                case 'L':
-                    turnLeft();
-                    break;
-
-                case 'R':
-                    turnRight();
-                    break;
-            }
-
+            // IN1 IN2 IN3 IN4 = 0 1 1 0
+            setMotorInputs(LOW, HIGH, HIGH, LOW);
             break;
+
+
+        case MotorCommand::RIGHT:
+
+            // IN1 IN2 IN3 IN4 = 1 0 0 1
+            setMotorInputs(HIGH, LOW, LOW, HIGH);
+            break;
+
+
+        case MotorCommand::STOP:
 
         default:
+
+            stopMotors();
             break;
     }
 }
 
+
+// ======================== Command Parser =====================
+
+void processCommand(char command) {
+
+    // Accept lowercase commands too.
+    if (command >= 'a' && command <= 'z') {
+        command -= ('a' - 'A');
+    }
+
+    switch (command) {
+
+        case 'H':
+
+            // Heartbeat only.
+            lastHeartbeatMs = millis();
+            break;
+
+
+        case 'F':
+
+            lastHeartbeatMs = millis();
+            executeCommand(MotorCommand::FORWARD);
+
+            Serial.println("[WiFi] FORWARD");
+            break;
+
+
+        case 'B':
+
+            lastHeartbeatMs = millis();
+            executeCommand(MotorCommand::BACKWARD);
+
+            Serial.println("[WiFi] BACKWARD");
+            break;
+
+
+        case 'L':
+
+            lastHeartbeatMs = millis();
+            executeCommand(MotorCommand::LEFT);
+
+            Serial.println("[WiFi] LEFT");
+            break;
+
+
+        case 'R':
+
+            lastHeartbeatMs = millis();
+            executeCommand(MotorCommand::RIGHT);
+
+            Serial.println("[WiFi] RIGHT");
+            break;
+
+
+        case 'S':
+
+            lastHeartbeatMs = millis();
+            executeCommand(MotorCommand::STOP);
+
+            Serial.println("[WiFi] STOP");
+            break;
+
+
+        // Ignore line endings and unrelated bytes.
+        case '\r':
+        case '\n':
+            break;
+
+
+        default:
+
+            Serial.print("[WiFi] Unknown command: ");
+            Serial.println(command);
+            break;
+    }
+}
+
+
+// ======================== Wi-Fi Client ========================
+
+void acceptClient() {
+
+    if (clientConnected) {
+        return;
+    }
+
+    WiFiClient incomingClient = tcpServer.available();
+
+    if (!incomingClient) {
+        return;
+    }
+
+    tcpClient = incomingClient;
+    tcpClient.setNoDelay(true);
+
+    clientConnected = true;
+
+    // Always start safely.
+    stopMotors();
+
+    lastHeartbeatMs = millis();
+
+    Serial.println();
+    Serial.println("[WiFi] Client connected");
+    Serial.print("[WiFi] Client IP: ");
+    Serial.println(tcpClient.remoteIP());
+}
+
+
+void disconnectClient() {
+
+    stopMotors();
+
+    if (tcpClient) {
+        tcpClient.stop();
+    }
+
+    clientConnected = false;
+
+    Serial.println("[WiFi] Client disconnected");
+    Serial.println("[WiFi] Motors STOPPED");
+}
+
+
+void receiveCommands() {
+
+    if (!clientConnected) {
+        return;
+    }
+
+    if (!tcpClient.connected()) {
+
+        disconnectClient();
+        return;
+    }
+
+    // TCP is a byte stream.
+    // Read every available byte, not just one.
+    while (tcpClient.available() > 0) {
+
+        char command = static_cast<char>(tcpClient.read());
+
+        processCommand(command);
+    }
+}
+
+
+// ======================== Watchdog ============================
+
+void checkWatchdog() {
+
+    if (!clientConnected) {
+        return;
+    }
+
+    unsigned long currentMs = millis();
+
+    if (currentMs - lastHeartbeatMs > FAILSAFE_TIMEOUT_MS) {
+
+        Serial.println("[Watchdog] Timeout!");
+        Serial.println("[Watchdog] Stopping motors");
+
+        disconnectClient();
+    }
+}
+
+
+// ======================== Setup ===============================
 
 void setup() {
 
     Serial.begin(115200);
 
-    pinMode(IN1_PIN, OUTPUT);
-    pinMode(IN2_PIN, OUTPUT);
-    pinMode(IN3_PIN, OUTPUT);
-    pinMode(IN4_PIN, OUTPUT);
+    // Configure motor pins.
+    pinMode(MOTOR_IN1, OUTPUT);
+    pinMode(MOTOR_IN2, OUTPUT);
+    pinMode(MOTOR_IN3, OUTPUT);
+    pinMode(MOTOR_IN4, OUTPUT);
 
+    // Safe initial state.
     stopMotors();
 
-    if (!SerialBT.begin(BT_DEVICE_NAME)) {
-        Serial.println("Bluetooth initialization failed");
-        return;
+    Serial.println();
+    Serial.println("================================");
+    Serial.println("       MyoDrive ESP32");
+    Serial.println("       Wi-Fi Controller");
+    Serial.println("================================");
+
+    // Start Wi-Fi Access Point.
+    WiFi.mode(WIFI_AP);
+
+    WiFi.softAPConfig(
+        localIP,
+        gateway,
+        subnet
+    );
+
+    bool apStarted = WiFi.softAP(
+        WIFI_SSID,
+        WIFI_PASSWORD
+    );
+
+    if (!apStarted) {
+
+        Serial.println("[WiFi] AP initialization FAILED");
+
+        stopMotors();
+
+        while (true) {
+            delay(1000);
+        }
     }
 
-    Serial.println("ESP32 ready");
-    Serial.println("Bluetooth started");
-    Serial.println(BT_DEVICE_NAME);
+    // Start TCP server.
+    tcpServer.begin();
+
+    lastHeartbeatMs = millis();
+
+    Serial.println("[WiFi] Access Point started");
+    Serial.print("[WiFi] SSID: ");
+    Serial.println(WIFI_SSID);
+
+    Serial.print("[WiFi] Password: ");
+    Serial.println(WIFI_PASSWORD);
+
+    Serial.print("[WiFi] IP: ");
+    Serial.println(WiFi.softAPIP());
+
+    Serial.print("[WiFi] TCP Port: ");
+    Serial.println(TCP_PORT);
+
+    Serial.println("[WiFi] Waiting for Python client...");
+
+    Serial.println("================================");
 }
 
 
+// ======================== Main Loop ===========================
+
 void loop() {
 
-    if (!SerialBT.hasClient()) {
+    // Accept a new client when disconnected.
+    acceptClient();
 
-        if (armed) {
-            disarm();
-        }
+    // Receive F/B/L/R/S/H commands.
+    receiveCommands();
 
-        return;
-    }
+    // Stop on communication timeout.
+    checkWatchdog();
 
-    while (SerialBT.available()) {
-
-        char command = static_cast<char>(SerialBT.read());
-
-        if (command == '\n' || command == '\r') {
-            continue;
-        }
-
-        handleCommand(command);
-    }
-
-    if (
-        armed &&
-        millis() - lastHeartbeat >= HEARTBEAT_TIMEOUT_MS
-    ) {
-        disarm();
-        Serial.println("Heartbeat timeout - motors stopped");
-    }
+    delay(1);
 }
 
